@@ -38,6 +38,7 @@ from PIL import Image
 import re
 import os
 import sys
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from openpyxl import Workbook
@@ -107,8 +108,13 @@ def _ocr_crop(image_path, top_frac, bottom_frac, binarize=True, left_frac=0.0, t
     return pytesseract.image_to_string(gray)
 
 
-def extract_date(image_path, year=None):
-    """Extract the date from the screenshot header by cropping the top.
+def extract_session(image_path, year=None):
+    """Read the session start from the screenshot header, e.g. "20 Feb 22:46".
+
+    Returns (tracking_date, start_label).  The start label identifies one
+    HeartGraph recording, so two screenshots of the same recording can be
+    recognised as copies instead of being added together.  Returns
+    (None, None) if no date can be read.
 
     year - if provided, use this year; otherwise fall back to the current
            calendar year (legacy flat-folder behaviour).
@@ -151,9 +157,15 @@ def extract_date(image_path, year=None):
             actual_date = screenshot_date + timedelta(days=1)
         else:
             actual_date = screenshot_date
-        return actual_date
+        start_label = f"{day:02d} {month_str.title()} {hour:02d}:{match.group(4)}"
+        return actual_date, start_label
 
-    return None
+    return None, None
+
+
+def extract_date(image_path, year=None):
+    """Return only the tracking date for a screenshot (see extract_session)."""
+    return extract_session(image_path, year=year)[0]
 
 
 def _year_from_name(name):
@@ -162,7 +174,7 @@ def _year_from_name(name):
     return int(m.group(1)) if m else None
 
 
-def extract_zones(text):
+def extract_zones(text, quiet=False):
     """Extract zone times from the zones screenshot.
 
     Zones in HeartGraph:
@@ -271,7 +283,7 @@ def extract_zones(text):
         zones['zone3'] = zone_data[2]
         zones['zone2'] = zone_data[3]
         zones['zone1'] = zone_data[4]
-    elif len(zone_data) > 0:
+    elif len(zone_data) > 0 and not quiet:
         # Partial extraction - log what we got for debugging
         print(f"    ⚠ Only found {len(zone_data)} zone values: {zone_data}")
 
@@ -326,8 +338,13 @@ def _find_hr_ranges(text):
     return pairs
 
 
-def extract_summary(text):
+def extract_summary(text, stats_only=False):
     """Extract summary stats from the summary screenshot.
+
+    stats_only - set True when text comes from a crop that holds only the
+        stats and no graph.  A max HR below 60 (possible in a short recording)
+        is then accepted; otherwise it is skipped, and a later fallback could
+        pick up a graph axis label such as 95 instead.
 
     Looks for:
         - Heart rate range: XX - YYY (max HR = YYY, min HR = XX)
@@ -388,8 +405,13 @@ def extract_summary(text):
         )
         if label_m:
             # Forward: scan text after the label
-            for n in re.findall(r'\b(\d{2,3})\b', text[label_m.end():]):
-                if 60 <= int(n) <= 220:
+            after = text[label_m.end():]
+            if stats_only:
+                # Drop the duration and the mean HR so only whole numbers are left.
+                after = re.sub(r'\d{1,2}:\d{2}(?::\d{2})?|\d+[.,]\d+', ' ', after)
+            lowest = 30 if stats_only else 60
+            for n in re.findall(r'\b(\d{2,3})\b', after):
+                if lowest <= int(n) <= 220:
                     summary['max_hr'] = int(n)
                     break
 
@@ -538,6 +560,91 @@ def _drop_invalid_mean(summary):
         del summary['mean_hr']
 
 
+# Binarisation levels used to read the stats strip and the zone table.  None
+# means "no binarisation" (Tesseract picks its own threshold).
+#
+# 160 is deliberately NOT here.  At 160 the teal grid lines behind the text
+# survive and close up the open side of a 5, so "53.8" is read as "83.8" and
+# "56.5" as "66.5".  Those values are below the day's max HR, so no range
+# guard can reject them.  At 130-150 the grid disappears and only text is left.
+_READ_THRESHOLDS = (130, 140, 150, None)
+
+
+def extract_duration(text):
+    """Return the session duration in seconds, or None if it can't be read."""
+    m = re.search(r'\b(\d{1,2}):(\d{2}):(\d{2})\b', text)
+    if not m:
+        return None
+    h, mins, secs = (int(g) for g in m.groups())
+    if mins > 59 or secs > 60:
+        return None
+    return h * 3600 + mins * 60 + secs
+
+
+def _vote(values):
+    """Return (winner, alternatives) for a list of independent OCR reads.
+
+    alternatives holds every other value that was read, most common first.
+    It is empty when all the reads agree.
+    """
+    ranked = [v for v, _ in Counter(values).most_common()]
+    return ranked[0], ranked[1:]
+
+
+def read_summary(image_path):
+    """Read the summary stats several ways and keep the majority answer.
+
+    Returns a dict with any of max_hr, mean_hr and duration, plus
+    'mean_alternatives' (other mean HR values that were read) and 'mean_reads'
+    (how many reads found a mean HR).
+    """
+    reads = []
+    for threshold in _READ_THRESHOLDS:
+        text = _ocr_crop(image_path, 0.06, 0.22,
+                         binarize=threshold is not None,
+                         threshold=threshold or 160)
+        result = extract_summary(text, stats_only=True)
+        _drop_invalid_mean(result)
+        duration = extract_duration(text)
+        if duration:
+            result['duration'] = duration
+        reads.append(result)
+        if _DEBUG:
+            print(f"    [DEBUG] read @{threshold} → {result}\n      text: {repr(text[:300])}")
+
+    summary = {}
+    for key in ('max_hr', 'duration'):
+        values = [r[key] for r in reads if key in r]
+        if values:
+            summary[key] = _vote(values)[0]
+
+    means = [r['mean_hr'] for r in reads if 'mean_hr' in r]
+    # A whole number usually means the decimal point was lost, so only use
+    # those when no read found a decimal.
+    decimals = [v for v in means if v != int(v)]
+    means = decimals or means
+    if means:
+        summary['mean_hr'], summary['mean_alternatives'] = _vote(means)
+        summary['mean_reads'] = len(means)
+    _drop_invalid_mean(summary)
+    return summary
+
+
+def read_zone_tables(image_path):
+    """Return every complete 5-zone table found by the clean reads."""
+    tables = []
+    for threshold in _READ_THRESHOLDS:
+        for left_frac in (0.0, 0.74):
+            text = _ocr_crop(image_path, 0.06, 0.30,
+                             binarize=threshold is not None,
+                             threshold=threshold or 160,
+                             left_frac=left_frac)
+            zones = extract_zones(text, quiet=True)
+            if len(zones) == 5:
+                tables.append(zones)
+    return tables
+
+
 def classify_screenshot(text):
     """Determine if a screenshot is a 'zones' or 'summary' type."""
     # --- Summary indicators checked first (unambiguous; absent from zones screens) ---
@@ -616,6 +723,45 @@ def _time_str_to_excel_serial(time_str):
     return total_seconds / 86400
 
 
+def _zone_seconds(zones):
+    """Total seconds across a zone dict."""
+    return sum(time_to_seconds(t) for t in zones.values())
+
+
+def _pick_zone_table(tables, duration=None):
+    """Choose the zone table to trust from several OCR reads.
+
+    The five zone times add up to the session duration, so when the duration
+    is known, the table whose total is closest to it wins (ties go to the most
+    common read).  Without a duration, the most common read wins.
+    """
+    ranked = [dict(t) for t, _ in
+              Counter(tuple(sorted(t.items())) for t in tables).most_common()]
+    if duration:
+        # sorted() is stable, so equally close tables stay in vote order.
+        ranked = sorted(ranked, key=lambda t: abs(_zone_seconds(t) - duration) // 60)
+    return {z: ranked[0][z] for z in _ZONE_KEYS if z in ranked[0]}
+
+
+def _store_zones(session, zones, tables, filename):
+    """Attach a zones screenshot to its session, ignoring repeat copies."""
+    if 'zones' in session:
+        print(f"  ↺ Same recording as {session['zones_file']}, not added again")
+        # A later screenshot of a recording that was still running is longer.
+        if _zone_seconds(zones) <= _zone_seconds(session['zones']) + 60:
+            return
+    session.update(zones=zones, zone_tables=tables, zones_file=filename)
+
+
+def _store_summary(session, summary, filename):
+    """Attach a summary screenshot to its session, ignoring repeat copies."""
+    if 'summary' in session:
+        print(f"  ↺ Same recording as {session['summary_file']}, not added again")
+        if summary.get('duration', 0) <= session['summary'].get('duration', 0) + 60:
+            return
+    session.update(summary=summary, summary_file=filename)
+
+
 def _process_folder(folder, year, image_extensions, daily_data):
     """Process all images in a single folder, appending results to daily_data.
 
@@ -639,7 +785,7 @@ def _process_folder(folder, year, image_extensions, daily_data):
 
         try:
             text = extract_text(img_path)
-            date = extract_date(img_path, year=year)
+            date, start_label = extract_session(img_path, year=year)
 
             if date is None:
                 print(f"  ⚠ Could not extract date, skipping")
@@ -721,14 +867,12 @@ def _process_folder(folder, year, image_extensions, daily_data):
                 if len(time_matches) >= 5:
                     screenshot_type = 'zones'
 
-            print(f"  Date: {date.strftime('%A, %B %d, %Y')} | Type: {screenshot_type}")
+            print(f"  Date: {date.strftime('%A, %B %d, %Y')} | "
+                  f"Session: {start_label} | Type: {screenshot_type}")
 
             if date_key not in daily_data:
-                daily_data[date_key] = {
-                    'date': date,
-                    'zone_sessions': [],
-                    'summary_sessions': [],
-                }
+                daily_data[date_key] = {'date': date, 'sessions': {}}
+            session = daily_data[date_key]['sessions'].setdefault(start_label, {})
 
             if screenshot_type == 'zones':
                 # Try every text source we collected and keep the best result.
@@ -798,21 +942,35 @@ def _process_folder(folder, year, image_extensions, daily_data):
                                 break
                         if len(zones) == 5:
                             break
+                # Add the clean reads.  Which table to trust is decided once
+                # the matching summary (and its duration) is known.
+                tables = read_zone_tables(img_path)
+                if len(zones) == 5:
+                    tables.append(zones)
+                if tables:
+                    zones = _pick_zone_table(tables)
                 if zones:
-                    daily_data[date_key]['zone_sessions'].append(zones)
+                    _store_zones(session, zones, tables or [zones], img_path.name)
                     print(f"  Zones extracted: {zones}")
                 else:
                     print(f"  ⚠ Could not parse zone data")
 
             elif screenshot_type == 'summary':
-                # Use the binarised data-region crop for extraction; the same
-                # grid noise that breaks zone extraction also garbles numbers
-                # in "Heart rate range: 45 - 95" / "Mean heart rate: 57.4".
-                if data_region_text is None:
-                    data_region_text = _ocr_crop(img_path, 0.08, 0.32)
-                summary = extract_summary(data_region_text)
-                _drop_invalid_mean(summary)
-                if _DEBUG:
+                # Majority vote across several clean reads.  The older steps
+                # below only run to fill in whatever the vote couldn't find.
+                voted = read_summary(img_path)
+                summary = {k: voted[k] for k in ('max_hr', 'mean_hr') if k in voted}
+                extras = {k: v for k, v in voted.items() if k not in summary}
+
+                # Fallback: binarised data-region crop.
+                if len(summary) < 2:
+                    if data_region_text is None:
+                        data_region_text = _ocr_crop(img_path, 0.08, 0.32)
+                    for k, v in extract_summary(data_region_text).items():
+                        if k not in summary:
+                            summary[k] = v
+                    _drop_invalid_mean(summary)
+                if _DEBUG and data_region_text is not None:
                     print(f"    [DEBUG] step 0 (0.08-0.32 binarized) → {summary}\n      text: {repr(data_region_text[:300])}")
 
                 # If the narrow crop returned only one of {max_hr, mean_hr},
@@ -928,8 +1086,8 @@ def _process_folder(folder, year, image_extensions, daily_data):
                         print(f"    [DEBUG] step 3 (full image) → {summary}\n      text: {repr(text[:300])}")
 
                 if summary:
-                    daily_data[date_key]['summary_sessions'].append(summary)
                     print(f"  Summary extracted: {summary}")
+                    _store_summary(session, {**summary, **extras}, img_path.name)
                 else:
                     print(f"  ⚠ Could not parse summary data")
             else:
@@ -999,46 +1157,127 @@ def seconds_to_time(total_seconds):
     return f"{h}:{m:02d}:{s:02d}"
 
 
-def aggregate_day(data):
-    """Aggregate multiple sessions for a single day.
+# Typical heart rate inside each zone, used to estimate what a day's mean HR
+# should be from its zone times.  Zones: blue < 50, green 50-70, yellow 70-82,
+# orange 82-92, red > 92.  Change these if the zones in HeartGraph change.
+_ZONE_TYPICAL_HR = {'zone1': 44, 'zone2': 57, 'zone3': 75, 'zone4': 86, 'zone5': 97}
+_MEAN_TOLERANCE = 4.5        # bpm between the mean HR and the zone estimate
+_MIN_CHECK_SECONDS = 3600    # recordings shorter than this are too short to estimate
+_MAX_DAY_SECONDS = 25.2 * 3600  # allows for the 25-hour day in November
 
-    - Zone times: summed across all sessions
-    - Mean HR: averaged across sessions
+
+def estimate_mean(zones):
+    """Estimate mean HR from zone times, or None if there is no zone time."""
+    total = _zone_seconds(zones)
+    if not total:
+        return None
+    return sum(time_to_seconds(t) * _ZONE_TYPICAL_HR[z] for z, t in zones.items()) / total
+
+
+def _resolve_session(session, issues):
+    """Settle one session's zones and mean HR by checking them against each other."""
+    summary = session.get('summary', {})
+    duration = summary.get('duration')
+    zones = session.get('zones')
+
+    if zones and duration:
+        zones = _pick_zone_table(session['zone_tables'], duration)
+        if len(zones) == 5 and abs(_zone_seconds(zones) - duration) > 120:
+            issues.append(
+                f"zone times add up to {seconds_to_time(_zone_seconds(zones))} "
+                f"but the recording lasted {seconds_to_time(duration)}")
+
+    mean = summary.get('mean_hr')
+    expected = None
+    if zones and len(zones) == 5 and _zone_seconds(zones) >= _MIN_CHECK_SECONDS:
+        expected = estimate_mean(zones)
+    if mean is not None and expected is not None and abs(mean - expected) > _MEAN_TOLERANCE:
+        # Only swap in a value that was actually read from the screenshot.
+        close = [v for v in summary.get('mean_alternatives', [])
+                 if abs(v - expected) <= _MEAN_TOLERANCE]
+        if close:
+            issues.append(f"mean HR read as {mean} and {close[0]}; used {close[0]}, "
+                          f"which fits the zone times")
+            mean = close[0]
+        else:
+            issues.append(f"mean HR {mean} doesn't fit the zone times "
+                          f"(expected about {expected:.0f})")
+    elif mean is not None and summary.get('mean_alternatives') and summary['mean_reads'] < 3:
+        issues.append(f"mean HR was hard to read: used {mean}, "
+                      f"also read as {summary['mean_alternatives'][0]}")
+
+    return zones, mean, duration
+
+
+def aggregate_day(data):
+    """Combine the sessions for a single day.
+
+    - Zone times: summed across sessions
+    - Mean HR: averaged across sessions, weighted by how long each one lasted
     - Max HR: highest value across sessions
 
-    Returns (zones_dict, summary_dict, num_sessions)
+    Returns (zones_dict, summary_dict, num_sessions, issues).  issues is a list
+    of plain-English notes about anything worth checking by hand.
     """
-    zone_sessions = data.get('zone_sessions', [])
-    summary_sessions = data.get('summary_sessions', [])
+    sessions = data['sessions']
+    issues = []
+    zone_totals = {}
+    means = []      # (mean_hr, seconds or None)
+    max_hrs = []
 
-    # Sum zone times
-    zones = {}
-    if zone_sessions:
-        for zone_key in ['zone5', 'zone4', 'zone3', 'zone2', 'zone1']:
-            total_secs = 0
-            for session in zone_sessions:
-                if zone_key in session:
-                    total_secs += time_to_seconds(session[zone_key])
-            if total_secs > 0:
-                zones[zone_key] = seconds_to_time(total_secs)
-            else:
-                # Still record zero if there were sessions (sensor was active, just no time in this zone)
-                if zone_sessions:
-                    zones[zone_key] = "0:00:00"
+    for label, session in sessions.items():
+        if 'zones' not in session:
+            issues.append(f"no zones screenshot for the {label} recording")
+        if 'mean_hr' not in session.get('summary', {}):
+            issues.append(f"no mean HR for the {label} recording")
 
-    # Aggregate summary stats
+        zones, mean, duration = _resolve_session(session, issues)
+        if zones:
+            if len(zones) < 5:
+                issues.append("some zone times could not be read")
+            for zone, time_str in zones.items():
+                zone_totals[zone] = zone_totals.get(zone, 0) + time_to_seconds(time_str)
+        if mean is not None:
+            means.append((mean, duration or (_zone_seconds(zones) if zones else None)))
+        if 'max_hr' in session.get('summary', {}):
+            max_hrs.append(session['summary']['max_hr'])
+
+    zones = {z: seconds_to_time(zone_totals[z]) for z in _ZONE_KEYS if z in zone_totals}
+
     summary = {}
-    if summary_sessions:
-        max_hrs = [s['max_hr'] for s in summary_sessions if 'max_hr' in s]
-        mean_hrs = [s['mean_hr'] for s in summary_sessions if 'mean_hr' in s]
+    if max_hrs:
+        summary['max_hr'] = max(max_hrs)
+        if zone_totals.get('zone5') and max(max_hrs) < 92:
+            issues.append(f"max HR {max(max_hrs)} is too low for a day with time in red")
+        elif len(zone_totals) == 5 and not zone_totals['zone5'] and max(max_hrs) > 93:
+            issues.append(f"max HR {max(max_hrs)} doesn't fit a day with no time in red")
+    if means:
+        if len(means) > 1 and all(seconds for _, seconds in means):
+            total = sum(seconds for _, seconds in means)
+            summary['mean_hr'] = round(sum(m * seconds for m, seconds in means) / total, 1)
+        else:
+            if len(means) > 1:
+                issues.append("mean HR is a plain average because a duration is missing")
+            summary['mean_hr'] = round(sum(m for m, _ in means) / len(means), 1)
 
-        if max_hrs:
-            summary['max_hr'] = max(max_hrs)
-        if mean_hrs:
-            summary['mean_hr'] = round(sum(mean_hrs) / len(mean_hrs), 1)
+    total_seconds = sum(zone_totals.values())
+    if total_seconds > _MAX_DAY_SECONDS:
+        issues.append(f"zone times add up to {total_seconds / 3600:.1f} hours")
 
-    num_sessions = max(len(zone_sessions), len(summary_sessions))
-    return zones, summary, num_sessions
+    return zones, summary, len(sessions), issues
+
+
+def _write_check_sheet(wb, issues_by_date):
+    """Add a "Check these" sheet listing days that need a look."""
+    ws = wb.create_sheet("Check these")
+    ws.append(['Date', 'What to check'])
+    for cell in ws[1]:
+        cell.font = Font(name='Arial', bold=True, size=11)
+    for date, issues in issues_by_date:
+        for issue in issues:
+            ws.append([date.strftime('%A, %B %d, %Y'), issue])
+    ws.column_dimensions['A'].width = 32
+    ws.column_dimensions['B'].width = 90
 
 
 def create_excel(daily_data, output_path):
@@ -1089,7 +1328,9 @@ def create_excel(daily_data, output_path):
     sorted_dates = sorted(daily_data.keys())
     if not sorted_dates:
         wb.save(output_path)
-        return 0
+        return 0, []
+
+    issues_by_date = []
 
     # Iterate over every calendar day from first to last so that days with no
     # screenshots get a date row with blank values instead of being omitted.
@@ -1110,7 +1351,9 @@ def create_excel(daily_data, output_path):
             continue  # leave B-H empty for missing days
 
         data = daily_data[date_key]
-        zones, summary, _ = aggregate_day(data)
+        zones, summary, _, issues = aggregate_day(data)
+        if issues:
+            issues_by_date.append((data['date'], issues))
 
         # Zone times (B-F)
         zone_map = {'B': 'zone5', 'C': 'zone4', 'D': 'zone3', 'E': 'zone2', 'F': 'zone1'}
@@ -1138,8 +1381,11 @@ def create_excel(daily_data, output_path):
             cell.font = data_font
             cell.alignment = Alignment(horizontal='center')
 
+    if issues_by_date:
+        _write_check_sheet(wb, issues_by_date)
+
     wb.save(output_path)
-    return len(sorted_dates)
+    return len(sorted_dates), issues_by_date
 
 
 def main():
@@ -1179,20 +1425,23 @@ def main():
     multi_session_days = []
     for date_key in sorted(daily_data.keys()):
         data = daily_data[date_key]
-        n_zones = len(data['zone_sessions'])
-        n_summary = len(data['summary_sessions'])
-        n = max(n_zones, n_summary)
+        n = len(data['sessions'])
         if n > 1:
             multi_session_days.append((data['date'], n))
 
-    num_days = create_excel(daily_data, output)
+    num_days, issues_by_date = create_excel(daily_data, output)
 
     print(f"\n{'=' * 60}")
     print(f"✓ Successfully extracted {num_days} day(s) of data")
     if multi_session_days:
-        print(f"  ℹ {len(multi_session_days)} day(s) had multiple sessions (zones summed, mean HR averaged, max HR = highest):")
+        print(f"  ℹ {len(multi_session_days)} day(s) had multiple sessions (zones summed, mean HR weighted by length, max HR = highest):")
         for d, n in multi_session_days:
             print(f"    • {d.strftime('%A, %B %d, %Y')}: {n} sessions")
+    if issues_by_date:
+        print(f"  ⚠ {len(issues_by_date)} day(s) to check (also listed in the \"Check these\" sheet):")
+        for d, issues in issues_by_date:
+            for issue in issues:
+                print(f"    • {d.strftime('%A, %B %d, %Y')}: {issue}")
     print(f"✓ Saved to: {output}")
     print(f"{'=' * 60}")
 

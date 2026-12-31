@@ -80,13 +80,21 @@ Zone columns are colour-coded to match their zone colour. The spreadsheet header
 
 ## Multiple Sessions Per Day
 
-If a day has more than one pair of screenshots (e.g., two separate tracking sessions), the script aggregates them as follows:
+Screenshots are grouped into recordings by the start time in the header (e.g., `20 Feb 22:46`). Extra copies of the same recording are ignored, so they are not added to the day twice.
+
+If a day has more than one recording, the script combines them as follows:
 
 - **Zone times**: summed across all sessions
-- **Mean HR**: averaged across sessions
+- **Mean HR**: averaged across sessions, weighted by how long each one lasted
 - **Max HR**: highest value across sessions
 
 Multi-session days are reported in the console output after processing.
+
+## Days to Check
+
+Each value is read several times and the most common answer is used. The zone times, recording length, mean HR and max HR are then compared with each other. If something is missing or doesn't fit, the day is listed in the console output and in a second sheet called **Check these**. The sheet is only added when there is something to check.
+
+The mean HR check assumes these zones: blue under 50, green 50–70, yellow 70–82, orange 82–92, red over 92. If your HeartGraph zones change, update `_ZONE_TYPICAL_HR` in `heartgraph_extractor.py`, along with the red-zone max HR limits (92 and 93) in `aggregate_day`.
 
 ## How It Works
 
